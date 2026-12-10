@@ -20,6 +20,8 @@ class MeltPool:
         width_mean: mean (mode number 0) of the oscillations
         chain_phases: vectors of one chain (:mod:`raptor.chains`) share a
             phase row, so the dimensions are continuous at every joint
+        end_caps: semicircular caps beyond each vector end; requires
+            chain_phases
     """
 
     def __init__(
@@ -35,7 +37,10 @@ class MeltPool:
         depth_shape_factor: float,
         enable_random_phases: bool,
         chain_phases: bool = False,
+        end_caps: bool = False,
     ):
+        if end_caps and not chain_phases:
+            raise ValueError("end_caps requires chain_phases.")
         self.width_oscillations = width_oscillations
         self.depth_oscillations = depth_oscillations
         self.height_oscillations = height_oscillations
@@ -50,6 +55,7 @@ class MeltPool:
 
         self.enable_random_phases = enable_random_phases
         self.chain_phases = chain_phases
+        self.end_caps = end_caps
 
         self.width_mean = self.width_oscillations[0, 0]
         self.depth_mean = self.depth_oscillations[0, 0]
@@ -192,7 +198,12 @@ class PathVector:
 
         # Oriented bounds support exact in-plane candidate tests.
         self.L0 = width_max / 2.0
-        self.L1 = np.hypot(p_max[0] - p_min[0], p_max[1] - p_min[1]) / 2.0
+        self.half_length = (
+            np.hypot(p_max[0] - p_min[0], p_max[1] - p_min[1]) / 2.0
+        )
+        # End caps reach one maximum half-width past each end.
+        cap_pad = width_max / 2.0 if melt_pool.end_caps else 0.0
+        self.L1 = self.half_length + cap_pad
         self.L2 = max(height_max, depth_max)
         self.L0_sqr = self.L0 * self.L0
         self.L1_sqr = self.L1 * self.L1

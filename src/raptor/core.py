@@ -15,6 +15,7 @@ from typing import List, Optional, Tuple
 import numpy as np
 from numba import get_num_threads, njit, prange
 
+from .chains import chain_indices
 from .resources import (
     MEMORY_UNIT_BYTES,
     filter_candidate_index_range,
@@ -176,6 +177,52 @@ def conservative_vertical_interval(
     )
 
 
+def _chain_joint_arrays(
+    path_vectors: List[PathVector], e1: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Flag chain starts and give each vector its neighbors' directions.
+
+    A vector that continues a chain has no unconditional start cap, because
+    the previous vector's end cap covers the shared joint. A direction is zero
+    where the vector has no neighbor in its chain.
+    """
+    chains = chain_indices(path_vectors)
+    chain_starts = np.ones(len(path_vectors), dtype=np.bool_)
+    chain_starts[1:] = chains[1:] != chains[:-1]
+    previous_e1 = np.zeros((len(path_vectors), 2), dtype=np.float64)
+    previous_e1[1:] = e1[:-1, :2]
+    previous_e1[chain_starts] = 0.0
+    next_e1 = np.zeros((len(path_vectors), 2), dtype=np.float64)
+    next_e1[:-1] = e1[1:, :2]
+    next_e1[:-1][chain_starts[1:]] = 0.0
+    return chain_starts, previous_e1, next_e1
+
+
+@njit(cache=True)
+def _end_dimensions(
+    table_offsets: np.ndarray,
+    table: np.ndarray,
+    sample_starts: np.ndarray,
+    full_point_counts: np.ndarray,
+) -> np.ndarray:
+    """Evaluate width, depth, and height at the end of each batch vector."""
+    n_vectors = sample_starts.shape[0]
+    dimensions = np.empty((n_vectors, 3), dtype=np.float64)
+    for vector_index in range(n_vectors):
+        width, depth, height = evaluate_spectral_table(
+            1.0,
+            vector_index,
+            table_offsets,
+            table,
+            sample_starts,
+            full_point_counts,
+        )
+        dimensions[vector_index, 0] = width
+        dimensions[vector_index, 1] = depth
+        dimensions[vector_index, 2] = height
+    return dimensions
+
+
 def compute_melt_mask_grid(
     origin: np.ndarray,
     voxel_shape: Tuple[int, int, int],
@@ -264,6 +311,12 @@ def compute_melt_mask_grid(
     e2 = np.array([p.e2 for p in path_vectors])
     L0_sqr = np.array([p.L0_sqr for p in path_vectors])
     L1_sqr = np.array([p.L1_sqr for p in path_vectors])
+    half_lengths = np.array([p.half_length for p in path_vectors])
+    chain_starts, previous_e1, next_e1 = _chain_joint_arrays(path_vectors, e1)
+    # Dimensions at each vector's end and, for continuing vectors, at the
+    # joint with the previous vector; filled batch by batch with end_caps.
+    end_dimensions = np.zeros((len(path_vectors), 3), dtype=np.float64)
+    joint_dimensions = np.zeros((len(path_vectors), 3), dtype=np.float64)
     AABB = np.array([p.AABB for p in path_vectors])
     z_bounds = np.ascontiguousarray(AABB[:, 4:6])
     centroids = np.array([p.centroid for p in path_vectors])
@@ -325,6 +378,12 @@ def compute_melt_mask_grid(
         e1,
         L0_sqr,
         L1_sqr,
+        half_lengths,
+        chain_starts,
+        previous_e1,
+        next_e1,
+        end_dimensions,
+        joint_dimensions,
         z_bounds,
         centroids,
         lower_z,
@@ -397,6 +456,15 @@ def compute_melt_mask_grid(
             start,
             stop,
         )
+        if melt_pool.end_caps:
+            end_dimensions[start:stop] = _end_dimensions(
+                spectral_table_offsets,
+                spectral_table,
+                spectral_plan.sample_starts[start:stop],
+                spectral_plan.point_counts[start:stop],
+            )
+            first = max(start, 1)
+            joint_dimensions[first:stop] = end_dimensions[first - 1 : stop - 1]
         if memory_plan.mode == "resident":
             batch_candidate_offsets = candidate_offsets
             batch_candidate_indices = candidate_indices
@@ -432,6 +500,12 @@ def compute_melt_mask_grid(
             spectral_plan.sample_starts[start:stop],
             spectral_plan.point_counts[start:stop],
             centroids[start:stop],
+            half_lengths[start:stop],
+            chain_starts[start:stop],
+            previous_e1[start:stop],
+            next_e1[start:stop],
+            joint_dimensions[start:stop],
+            melt_pool.end_caps,
             height_shape_factor,
             depth_shape_factor,
             boundary_tracking,
@@ -462,6 +536,12 @@ def compute_melt_mask_kernel(
     spectral_sample_starts: np.ndarray,
     spectral_full_point_counts: np.ndarray,
     centroids: np.ndarray,
+    half_lengths: np.ndarray,
+    chain_starts: np.ndarray,
+    previous_e1: np.ndarray,
+    next_e1: np.ndarray,
+    joint_dimensions: np.ndarray,
+    end_caps: bool,
     height_shape_factor: np.float64,
     depth_shape_factor: np.float64,
     boundary_tracking: bool,
@@ -471,6 +551,8 @@ def compute_melt_mask_kernel(
     Each path reads independently evaluated width, depth, and height histories.
     Parallelism is across columns, so each phase-field element has one writer.
     Without ``boundary_tracking`` only melted voxels are written (phase 1).
+    With ``end_caps`` each vector also melts a semicircular cap beyond its
+    ends; caps at interior joints write no boundary inside the neighbor.
     """
     n_tile_y = (voxel_shape[1] + tile_size - 1) // tile_size
     n_columns = voxel_shape[0] * voxel_shape[1]
@@ -514,6 +596,47 @@ def compute_melt_mask_kernel(
             )
 
             local_y = dot_e0_xy
+            boundary_silent = False
+            excess = abs(dot_e1_xy) - half_lengths[vector_index]
+            if end_caps and excess > 0.0:
+                # A cap is a solid of revolution about the endpoint, with the
+                # endpoint's dimensions (the time fraction is clamped).
+                is_start_cap = dot_e1_xy < 0.0
+                if (
+                    is_start_cap
+                    and not chain_starts[vector_index]
+                    and width <= joint_dimensions[vector_index, 0]
+                    and depth <= joint_dimensions[vector_index, 1]
+                    and height <= joint_dimensions[vector_index, 2]
+                ):
+                    # Inside the previous vector's end cap.
+                    continue
+                end_offset = half_lengths[vector_index]
+                if is_start_cap:
+                    end_offset = -end_offset
+                # Position relative to the endpoint. Grid points can lie on
+                # the joint plane, so keep this order of operations.
+                rel_x = vx - (
+                    centroids[vector_index, 0]
+                    + e1[vector_index, 0] * end_offset
+                )
+                rel_y = vy - (
+                    centroids[vector_index, 1]
+                    + e1[vector_index, 1] * end_offset
+                )
+                if is_start_cap:
+                    # Silent behind the joint, inside the previous vector.
+                    boundary_silent = (
+                        rel_x * previous_e1[vector_index, 0]
+                        + rel_y * previous_e1[vector_index, 1]
+                    ) < 0.0
+                else:
+                    # Silent ahead of the joint, where the next vector melts.
+                    boundary_silent = (
+                        rel_x * next_e1[vector_index, 0]
+                        + rel_y * next_e1[vector_index, 1]
+                    ) > 0.0
+                local_y = np.sqrt(dot_e0_xy * dot_e0_xy + excess * excess)
             local_y_sqr = local_y * local_y
             half_width = width / 2.0
             y_scaled = local_y / half_width
@@ -584,6 +707,8 @@ def compute_melt_mask_kernel(
                     depth_shape_factor,
                     resolution,
                 )
+                if boundary_silent:
+                    is_voxel_boundary = False
                 previous_phase = melt_mask[flat_index]
                 if is_voxel_melted:
                     melt_mask[flat_index] = 1

@@ -73,6 +73,7 @@ def main() -> int:
             "enable_random_segment_phase"
         ]
         chain_phases = scan_pattern_parameters.get("chain_phases", False)
+        end_caps = scan_pattern_parameters.get("end_caps", False)
         powder_consolidation = scan_pattern_parameters.get(
             "powder_consolidation", DEFAULT_POWDER_CONSOLIDATION
         )
@@ -192,6 +193,7 @@ def main() -> int:
         "Scan Paths": scan_path_files,
         "Random Phases": f"{enable_random_phases}",
         "Chain Phases": f"{chain_phases}",
+        "End Caps": f"{end_caps}",
         "Layer Height": f"{layer_height:.2e} m",
         "Powder Consolidation": f"{powder_consolidation}",
         "VTK Output": vtk_file,
@@ -248,12 +250,14 @@ def main() -> int:
                 enable_random_phases,
                 means=melt_pool_means,
                 chain_phases=chain_phases,
+                end_caps=end_caps,
             )
         else:
             melt_pool = create_melt_pool(
                 melt_pool_data,
                 enable_random_phases,
                 chain_phases=chain_phases,
+                end_caps=end_caps,
             )
 
         # instantiate voxel grid

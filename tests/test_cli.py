@@ -212,3 +212,13 @@ def test_cli_passes_chain_phases(tmp_path, monkeypatch):
 
     assert status == 0
     assert observed["melt_pool"].chain_phases
+
+
+def test_cli_passes_end_caps(tmp_path, monkeypatch):
+    case_dir = _write_case(
+        tmp_path, SPECTRAL_MELT_POOL, "  chain_phases: true\n  end_caps: true"
+    )
+    status, observed = _run_cli(case_dir, monkeypatch)
+
+    assert status == 0
+    assert observed["melt_pool"].end_caps

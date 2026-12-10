@@ -10,17 +10,22 @@
 # =============================================================================
 """Tests for the current melt-mask geometry and compiled core kernel."""
 
+import dataclasses
+from pathlib import Path
+
 import numpy as np
 import pytest
 
 import raptor.core as core
 import raptor.resources as resources
+from raptor.api import _assign_melt_pool_properties
 from raptor.core import (
     classify_horizontal_melt_and_boundary,
     conservative_vertical_interval,
     compute_melt_mask_grid,
 )
 from raptor.spectral import (
+    build_spectral_history_batch,
     build_spectral_tables,
     evaluate_spectra_fast,
     evaluate_spectral_table,
@@ -838,3 +843,489 @@ class TestComputeMeltMask:
         np.testing.assert_array_equal(vector.width_phases, width[:, 2])
         np.testing.assert_array_equal(vector.depth_phases, depth[:, 2])
         np.testing.assert_array_equal(vector.height_phases, height[:, 2])
+
+
+# =============================================================================
+# Tests for end caps
+# =============================================================================
+
+DATA = Path(__file__).parent / "data"
+CAP_HEIGHT = 60.0e-6
+# Vertical extent of the cap test grids: one track plus two voxels.
+CAP_Z_RANGE = (-DEPTH - 2 * RESOLUTION, CAP_HEIGHT + 2 * RESOLUTION)
+
+
+def _cap_constant_pool(end_caps):
+    oscillations = [
+        np.array([[value, 0.0, 0.0]]) for value in (WIDTH, DEPTH, CAP_HEIGHT)
+    ]
+    return MeltPool(
+        *oscillations,
+        WIDTH,
+        DEPTH,
+        CAP_HEIGHT,
+        2.0,
+        2.0,
+        2.0,
+        False,
+        chain_phases=end_caps,
+        end_caps=end_caps,
+    )
+
+
+def _cap_random_pool(end_caps=False):
+    def oscillations(mean, amplitudes, frequencies):
+        rows = [[mean, 0.0, 0.0]] + [
+            [amplitude, frequency, 0.3]
+            for amplitude, frequency in zip(amplitudes, frequencies)
+        ]
+        return np.array(rows, dtype=np.float64)
+
+    width = oscillations(WIDTH, [10e-6, 6e-6, 3e-6], [210.0, 740.0, 1830.0])
+    depth = oscillations(DEPTH, [5e-6, 2e-6], [330.0, 1170.0])
+    height = oscillations(CAP_HEIGHT, [4e-6, 2e-6, 1e-6], [150.0, 520.0, 990.0])
+    return MeltPool(
+        width,
+        depth,
+        height,
+        np.abs(width[:, 0]).sum(),
+        np.abs(depth[:, 0]).sum(),
+        np.abs(height[:, 0]).sum(),
+        2.0,
+        2.0,
+        2.0,
+        True,
+        chain_phases=end_caps,
+        end_caps=end_caps,
+    )
+
+
+def _cap_step_pool(vectors, widths, depths, heights, pad_frequency=None):
+    """Give each vector its own constant dimensions with end caps on.
+
+    The pool has one mode sized to the largest dimensions, and each vector's
+    phase sets its constant value. ``pad_frequency`` adds a 1 um mode that
+    enlarges the spectral table.
+    """
+    amplitudes = [max(widths), max(depths), max(heights)]
+    extra = [] if pad_frequency is None else [[1e-6, pad_frequency, 0.0]]
+    oscillations = [
+        np.array([[amplitude, 0.0, 0.0]] + extra) for amplitude in amplitudes
+    ]
+    maxima = [amplitude + 1e-6 * len(extra) for amplitude in amplitudes]
+    melt_pool = MeltPool(
+        *oscillations,
+        *maxima,
+        2.0,
+        2.0,
+        2.0,
+        False,
+        chain_phases=True,
+        end_caps=True,
+    )
+    padding = [0.0] * len(extra)
+    for vector, width, depth, height in zip(vectors, widths, depths, heights):
+        vector.set_melt_pool_properties(melt_pool)
+        vector.width_phases = np.array(
+            [np.arccos(min(width / amplitudes[0], 1.0))] + padding
+        )
+        vector.depth_phases = np.array(
+            [np.arccos(min(depth / amplitudes[1], 1.0))] + padding
+        )
+        vector.height_phases = np.array(
+            [np.arccos(min(height / amplitudes[2], 1.0))] + padding
+        )
+        vector.phases = vector.width_phases
+    return melt_pool
+
+
+def _cap_vectors(points, speed=1.0, dwell=0.0):
+    """Horizontal vectors through ``points``, with a dwell at each joint."""
+    vectors = []
+    start_time = 0.0
+    for start, end in zip(points[:-1], points[1:]):
+        start = np.array([start[0], start[1], 0.0])
+        end = np.array([end[0], end[1], 0.0])
+        duration = np.hypot(*(end - start)[:2]) / speed
+        vectors.append(
+            PathVector(start, end, start_time, start_time + duration)
+        )
+        start_time += duration + dwell
+    for vector in vectors:
+        vector.set_coordinate_frame()
+    return vectors
+
+
+def _cap_grid(lower, upper):
+    lower = np.asarray(lower, dtype=np.float64)
+    upper = np.asarray(upper, dtype=np.float64)
+    counts = np.floor((upper - lower) / RESOLUTION + 0.5).astype(int) + 1
+    return lower, tuple(int(n) for n in counts)
+
+
+def _cap_mask(
+    vectors,
+    melt_pool,
+    lower,
+    upper,
+    *,
+    seed=None,
+    assign_phases=True,
+    boundary_tracking=False,
+    memory_limit_mb=None,
+    diagnostics=None,
+):
+    """Melt mask on a box, with phases drawn from ``seed`` by default."""
+    if assign_phases:
+        _assign_melt_pool_properties(vectors, melt_pool, seed)
+    origin, shape = _cap_grid(lower, upper)
+    active, _, tile_size, offsets, indices = build_spatial_index(
+        origin, shape, RESOLUTION, vectors
+    )
+    mask = compute_melt_mask_grid(
+        origin,
+        shape,
+        RESOLUTION,
+        melt_pool,
+        active,
+        tile_size=tile_size,
+        candidate_offsets=offsets,
+        candidate_indices=indices,
+        boundary_tracking=boundary_tracking,
+        memory_limit_mb=memory_limit_mb,
+        diagnostics=diagnostics,
+    )
+    return mask.reshape(shape), origin, shape
+
+
+def _cap_coordinates(origin, shape):
+    axes = [origin[k] + RESOLUTION * np.arange(shape[k]) for k in range(3)]
+    return np.meshgrid(*axes, indexing="ij")
+
+
+def _segment_distance(x, y, start, end):
+    start = np.asarray(start, dtype=np.float64)
+    direction = np.asarray(end, dtype=np.float64) - start
+    length_sqr = direction @ direction
+    if length_sqr == 0.0:
+        fraction = np.zeros_like(x)
+    else:
+        fraction = np.clip(
+            ((x - start[0]) * direction[0] + (y - start[1]) * direction[1])
+            / length_sqr,
+            0.0,
+            1.0,
+        )
+    return np.hypot(
+        x - start[0] - fraction * direction[0],
+        y - start[1] - fraction * direction[1],
+    )
+
+
+def _cross_section_value(r, z, width=WIDTH, depth=DEPTH, height=CAP_HEIGHT):
+    """Shape-factor-2 cross section: below 1 inside, above 1 outside."""
+    semi_axis = np.where(z >= 0.0, height, depth)
+    return (r / (width / 2.0)) ** 2 + (z / semi_axis) ** 2
+
+
+def _count_mismatches(mask, value, band=1e-3):
+    """Count voxels classified wrongly away from the surface."""
+    clear = np.abs(value - 1.0) > band
+    return int(np.count_nonzero((mask.astype(bool) != (value < 1.0)) & clear))
+
+
+def _step_case(ratio):
+    """Two collinear vectors; the second is ``ratio`` times the first."""
+    points = [(0.0, 0.0), (3e-4, 0.0), (6e-4, 0.0)]
+    dimensions = (
+        [WIDTH, ratio * WIDTH],
+        [DEPTH, ratio * DEPTH],
+        [CAP_HEIGHT, ratio * CAP_HEIGHT],
+    )
+    lower = (-2e-4, -2e-4, CAP_Z_RANGE[0] * 1.4)
+    upper = (8e-4, 2e-4, CAP_Z_RANGE[1] * 1.4)
+    return points, dimensions, lower, upper
+
+
+def _step_mask(ratio, boundary_tracking=False):
+    points, dimensions, lower, upper = _step_case(ratio)
+    vectors = _cap_vectors(points)
+    melt_pool = _cap_step_pool(vectors, *dimensions)
+    return _cap_mask(
+        vectors,
+        melt_pool,
+        lower,
+        upper,
+        assign_phases=False,
+        boundary_tracking=boundary_tracking,
+    )
+
+
+def _step_values(ratio, x, y, z):
+    """Cross-section values of the two vectors of a step case."""
+    points, (widths, depths, heights), _, _ = _step_case(ratio)
+    return [
+        _cross_section_value(
+            _segment_distance(x, y, points[i], points[i + 1]),
+            z,
+            widths[i],
+            depths[i],
+            heights[i],
+        )
+        for i in range(2)
+    ]
+
+
+class TestEndCaps:
+    def test_end_caps_require_chain_phases(self):
+        with pytest.raises(ValueError, match="chain_phases"):
+            MeltPool(
+                *[np.array([[WIDTH, 0.0, 0.0]])] * 3,
+                WIDTH,
+                DEPTH,
+                CAP_HEIGHT,
+                2.0,
+                2.0,
+                2.0,
+                False,
+                end_caps=True,
+            )
+
+    def test_flag_off_matches_reference(self):
+        """Mask from the kernel before end caps existed."""
+        points = [(0, 0), (6e-4, 0), (6e-4, 5e-4), (2e-4, 9e-4)]
+        vectors = _cap_vectors(points) + _cap_vectors(
+            [(-2e-4, 3e-4), (3e-4, 3e-4)]
+        )
+        mask, _, _ = _cap_mask(
+            vectors,
+            _cap_random_pool(),
+            (-4e-4, -2e-4, CAP_Z_RANGE[0]),
+            (9e-4, 1.1e-3, CAP_Z_RANGE[1]),
+            seed=7,
+        )
+        reference = np.load(DATA / "caps_off_reference.npz")["mask"]
+        np.testing.assert_array_equal(mask, reference)
+
+    def test_single_vector_is_capsule(self):
+        start, end = (0.0, 0.0), (4e-4, 0.0)
+        mask, origin, shape = _cap_mask(
+            _cap_vectors([start, end]),
+            _cap_constant_pool(True),
+            (-2e-4, -1.5e-4, CAP_Z_RANGE[0]),
+            (6e-4, 1.5e-4, CAP_Z_RANGE[1]),
+        )
+        x, y, z = _cap_coordinates(origin, shape)
+        value = _cross_section_value(_segment_distance(x, y, start, end), z)
+        assert _count_mismatches(mask, value) == 0
+
+    def test_bend_has_no_gap(self):
+        points = [(0.0, 0.0), (4e-4, 0.0), (4e-4, 4e-4)]
+        lower = (-2e-4, -2e-4, CAP_Z_RANGE[0])
+        upper = (6e-4, 6e-4, CAP_Z_RANGE[1])
+        capped, origin, shape = _cap_mask(
+            _cap_vectors(points), _cap_constant_pool(True), lower, upper
+        )
+        x, y, z = _cap_coordinates(origin, shape)
+        distance = np.minimum(
+            _segment_distance(x, y, points[0], points[1]),
+            _segment_distance(x, y, points[1], points[2]),
+        )
+        value = _cross_section_value(distance, z)
+        assert _count_mismatches(capped, value) == 0
+
+        abrupt, _, _ = _cap_mask(
+            _cap_vectors(points), _cap_constant_pool(False), lower, upper
+        )
+        outer_wedge = (x > 4e-4) & (y < 0.0) & (value < 1.0 - 1e-3)
+        assert np.count_nonzero(outer_wedge & (abrupt == 0)) > 0
+
+    def test_spot_vector_is_disc(self):
+        center = np.array([1e-4, 1e-4, 0.0])
+        vector = PathVector(center, center.copy(), 0.0, 1e-4)
+        vector.set_coordinate_frame()
+        mask, origin, shape = _cap_mask(
+            [vector],
+            _cap_constant_pool(True),
+            (-1e-4, -1e-4, CAP_Z_RANGE[0]),
+            (3e-4, 3e-4, CAP_Z_RANGE[1]),
+        )
+        x, y, z = _cap_coordinates(origin, shape)
+        distance = np.hypot(x - center[0], y - center[1])
+        assert _count_mismatches(mask, _cross_section_value(distance, z)) == 0
+
+    def test_streamed_equals_resident(self):
+        # 300 back-and-forth vectors on one line: a large table, a small grid.
+        points = [((i % 2) * 2e-3, 0.0) for i in range(301)]
+
+        def run(memory_limit_mb):
+            diagnostics = {}
+            mask, _, _ = _cap_mask(
+                _cap_vectors(points, speed=0.05),
+                _cap_random_pool(end_caps=True),
+                (-2e-4, -2e-4, -1e-5),
+                (2.2e-3, 2e-4, 1e-5),
+                seed=4,
+                memory_limit_mb=memory_limit_mb,
+                diagnostics=diagnostics,
+            )
+            return mask, diagnostics["spectral_table_batches"]
+
+        resident, resident_batches = run(None)
+        streamed, streamed_batches = run(1)
+        assert resident_batches == 1
+        assert streamed_batches > 1
+        np.testing.assert_array_equal(resident, streamed)
+
+    def test_window_holding_only_a_cap(self):
+        start, end = (0.0, 0.0), (4e-4, 0.0)
+        mask, origin, shape = _cap_mask(
+            _cap_vectors([start, end]),
+            _cap_constant_pool(True),
+            (4.2e-4, -1.2e-4, CAP_Z_RANGE[0]),
+            (5.2e-4, 1.2e-4, CAP_Z_RANGE[1]),
+        )
+        x, y, z = _cap_coordinates(origin, shape)
+        value = _cross_section_value(_segment_distance(x, y, start, end), z)
+        assert np.count_nonzero(value < 1.0 - 1e-3) > 0
+        assert _count_mismatches(mask, value) == 0
+
+    def test_corner_caps_coincide_with_random_phases(self):
+        points = [(0.0, 0.0), (4e-4, 0.0), (4e-4, 4e-4)]
+        vectors = _cap_vectors(points, speed=0.5, dwell=1e-3)
+        melt_pool = _cap_random_pool(end_caps=True)
+        mask, origin, shape = _cap_mask(
+            vectors,
+            melt_pool,
+            (-2e-4, -2e-4, CAP_Z_RANGE[0]),
+            (6e-4, 6e-4, CAP_Z_RANGE[1]),
+            seed=9,
+        )
+        plan = prepare_spectral_history_plan(RESOLUTION, melt_pool, vectors)
+        offsets, table = build_spectral_history_batch(plan, 0, len(vectors))
+        width, depth, height = evaluate_spectral_table(
+            1.0, 0, offsets, table, plan.sample_starts, plan.point_counts
+        )
+        x, y, z = _cap_coordinates(origin, shape)
+        value = _cross_section_value(
+            np.hypot(x - 4e-4, y), z, float(width), float(depth), float(height)
+        )
+        # Only the two caps at the corner reach the outer wedge.
+        outer_wedge = (x > 4e-4) & (y < 0.0)
+        assert (
+            _count_mismatches(
+                np.where(outer_wedge, mask, 0),
+                np.where(outer_wedge, value, 2.0),
+            )
+            == 0
+        )
+
+    def test_split_track_keeps_boundary_codes(self):
+        lower = (-2e-4, -1.5e-4, CAP_Z_RANGE[0])
+        upper = (1.0e-3, 1.5e-4, CAP_Z_RANGE[1])
+
+        def codes(points, end_caps):
+            mask, _, _ = _cap_mask(
+                _cap_vectors(points),
+                _cap_constant_pool(end_caps),
+                lower,
+                upper,
+                boundary_tracking=True,
+            )
+            return mask
+
+        whole = [(0.0, 0.0), (8e-4, 0.0)]
+        split = [(0.0, 0.0), (4e-4, 0.0), (8e-4, 0.0)]
+        capped_whole = codes(whole, True)
+        capped_split = codes(split, True)
+        np.testing.assert_array_equal(capped_whole > 0, capped_split > 0)
+        abrupt_changes = np.count_nonzero(
+            codes(whole, False) != codes(split, False)
+        )
+        capped_changes = np.count_nonzero(capped_whole != capped_split)
+        assert capped_changes <= abrupt_changes
+
+    def test_bend_outer_wedge_keeps_boundary(self):
+        points = [(0.0, 0.0), (4e-4, 0.0), (4e-4, 4e-4)]
+        codes, origin, shape = _cap_mask(
+            _cap_vectors(points),
+            _cap_constant_pool(True),
+            (-2e-4, -1.5e-4, CAP_Z_RANGE[0]),
+            (1.0e-3, 1.5e-4, CAP_Z_RANGE[1]),
+            boundary_tracking=True,
+        )
+        x, y, z = _cap_coordinates(origin, shape)
+        outer_wedge = (x > 4e-4 + RESOLUTION) & (y < -RESOLUTION)
+        # Exclude the apex plane, where the vertical bound clips the track.
+        surface = (
+            np.abs(_cross_section_value(np.hypot(x - 4e-4, y), z) - 1.0) < 0.02
+        ) & (z < CAP_HEIGHT - RESOLUTION)
+        selected = outer_wedge & surface
+        assert np.count_nonzero(selected) > 0
+        assert np.all(codes[selected] >= 2)
+
+    def test_equal_dimension_chains_match_reference(self):
+        """Masks and codes from the kernel before conditional start caps."""
+        cases = {
+            "split": [(0.0, 0.0), (2e-4, 0.0), (4e-4, 0.0), (6e-4, 0.0)]
+            + [(8e-4, 0.0)],
+            "zigzag": [(0.0, 0.0), (2e-4, 1e-4), (4e-4, -1e-4), (6e-4, 1e-4)]
+            + [(8e-4, 0.0)],
+            "bend": [(0.0, 0.0), (4e-4, 0.0), (4e-4, 2.5e-4)],
+        }
+        reference = np.load(DATA / "start_caps_reference.npz")
+        for name, points in cases.items():
+            n_vectors = len(points) - 1
+            for boundary_tracking in (False, True):
+                vectors = _cap_vectors(points)
+                melt_pool = _cap_step_pool(
+                    vectors,
+                    [WIDTH] * n_vectors,
+                    [DEPTH] * n_vectors,
+                    [CAP_HEIGHT] * n_vectors,
+                )
+                mask, _, _ = _cap_mask(
+                    vectors,
+                    melt_pool,
+                    (-2e-4, -3e-4, CAP_Z_RANGE[0]),
+                    (1.0e-3, 3e-4, CAP_Z_RANGE[1]),
+                    assign_phases=False,
+                    boundary_tracking=boundary_tracking,
+                )
+                key = f"{name}_{int(boundary_tracking)}"
+                np.testing.assert_array_equal(mask, reference[key], key)
+
+    @pytest.mark.parametrize("ratio", [1.3, 1.0 / 1.3])
+    def test_dimension_step_is_union_of_capsules(self, ratio):
+        mask, origin, shape = _step_mask(ratio)
+        x, y, z = _cap_coordinates(origin, shape)
+        first, second = _step_values(ratio, x, y, z)
+        assert _count_mismatches(mask, np.minimum(first, second)) == 0
+
+    def test_start_cap_silent_behind_joint(self):
+        codes, origin, shape = _step_mask(1.3, boundary_tracking=True)
+        x, y, z = _cap_coordinates(origin, shape)
+        first, second = _step_values(1.3, x, y, z)
+        # Deep inside the first vector and inside the larger start cap.
+        selected = (x < 3e-4 - 2 * RESOLUTION) & (first < 0.6) & (second < 1.0)
+        assert np.count_nonzero(selected) > 0
+        assert np.all(codes[selected] == 1)
+
+    @pytest.mark.parametrize("ratio", [1.3, 1.0, 1.0 / 1.3])
+    @pytest.mark.parametrize("boundary_tracking", [False, True])
+    def test_batch_split_at_joint_equals_resident(
+        self, ratio, boundary_tracking, monkeypatch
+    ):
+        resident, _, _ = _step_mask(ratio, boundary_tracking)
+
+        plan_memory_execution = core.plan_memory_execution
+
+        def split_at_joint(*args, **kwargs):
+            plan = plan_memory_execution(*args, **kwargs)
+            return dataclasses.replace(
+                plan, mode="streamed", batches=[(0, 1), (1, 2)]
+            )
+
+        monkeypatch.setattr(core, "plan_memory_execution", split_at_joint)
+        streamed, _, _ = _step_mask(ratio, boundary_tracking)
+        np.testing.assert_array_equal(resident, streamed)

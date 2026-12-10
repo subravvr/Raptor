@@ -1281,7 +1281,7 @@ class TestChainPhases:
             )
             assert vector.phases is vector.width_phases
 
-    def test_factories_pass_chain_phases(self):
+    def test_factories_pass_flags(self):
         spectrum = np.array([[200e-6, 0.0, 0.0], [5e-6, 300.0, 0.1]])
         spectra = {
             "width": (spectrum, 1.0, 2.0),
@@ -1292,6 +1292,12 @@ class TestChainPhases:
             spectra, True, chain_phases=True
         )
         assert melt_pool.chain_phases
+        melt_pool = create_melt_pool_from_spectra(
+            spectra, True, chain_phases=True, end_caps=True
+        )
+        assert melt_pool.end_caps
+        with pytest.raises(ValueError, match="chain_phases"):
+            create_melt_pool_from_spectra(spectra, True, end_caps=True)
 
         series = np.column_stack(
             (np.linspace(0, 1e-2, 64), 1e-4 + 1e-6 * np.sin(np.arange(64)))

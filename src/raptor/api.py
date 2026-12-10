@@ -226,6 +226,7 @@ def _build_melt_pool(
     shape_factors: Dict[str, float],
     enable_random_phases: bool,
     chain_phases: bool = False,
+    end_caps: bool = False,
 ) -> MeltPool:
     """Construct a MeltPool from validated (m, 3) spectral arrays."""
     width_oscillations = components["width"]
@@ -243,6 +244,7 @@ def _build_melt_pool(
         shape_factors["depth"],
         enable_random_phases,
         chain_phases,
+        end_caps,
     )
 
 
@@ -252,14 +254,15 @@ def create_melt_pool(
     tolerance: Optional[float] = None,
     *,
     chain_phases: bool = False,
+    end_caps: bool = False,
 ) -> MeltPool:
     """Create a melt pool from ``(time, value)`` series for each dimension.
 
     ``melt_pool_dict`` maps ``"width"``, ``"depth"`` and ``"height"`` to
     ``(data, n_modes, scale, shape_factor)`` tuples, where ``data`` has shape
     ``(n, 2)``. To supply precomputed spectra instead, use
-    :func:`create_melt_pool_from_spectra`. ``chain_phases`` is passed to
-    :class:`MeltPool`.
+    :func:`create_melt_pool_from_spectra`. ``chain_phases`` and ``end_caps``
+    are passed to :class:`MeltPool`.
     """
     _require_melt_pool_dimensions(melt_pool_dict)
     processed_components: Dict[str, np.ndarray] = {}
@@ -302,6 +305,7 @@ def create_melt_pool(
         shape_factors,
         enable_random_phases,
         chain_phases=chain_phases,
+        end_caps=end_caps,
     )
 
 
@@ -311,6 +315,7 @@ def create_melt_pool_from_spectra(
     means: Optional[Dict[str, float]] = None,
     *,
     chain_phases: bool = False,
+    end_caps: bool = False,
 ) -> MeltPool:
     """Create a melt pool from precomputed cosine spectra.
 
@@ -335,7 +340,7 @@ def create_melt_pool_from_spectra(
     mean. Passing the width spectrum as the depth with ``scale = eta_D``
     therefore gives ``D(t) = eta_D * W(t)``.
 
-    ``chain_phases`` is passed to :class:`MeltPool`.
+    ``chain_phases`` and ``end_caps`` are passed to :class:`MeltPool`.
     """
     _require_melt_pool_dimensions(spectra)
     means = {} if means is None else dict(means)
@@ -403,6 +408,7 @@ def create_melt_pool_from_spectra(
         shape_factors,
         enable_random_phases,
         chain_phases=chain_phases,
+        end_caps=end_caps,
     )
 
 
