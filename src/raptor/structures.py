@@ -200,8 +200,8 @@ class PathVector:
         self.L0 = width_max / 2.0
         self.half_length = (
             np.hypot(p_max[0] - p_min[0], p_max[1] - p_min[1]) / 2.0
-        )
-        # End caps reach one maximum half-width past each end.
+        )  # Revised computation here since we need to account for end caps
+        # End caps extend OBB one maximal half-width past each end of a vector.
         cap_pad = width_max / 2.0 if melt_pool.end_caps else 0.0
         self.L1 = self.half_length + cap_pad
         self.L2 = max(height_max, depth_max)

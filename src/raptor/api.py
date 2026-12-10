@@ -417,8 +417,9 @@ def _remove_chain_dwell(
 ) -> None:
     """Shift phases so that each chain's dimensions skip its dwells.
 
-    Dimensions are evaluated in global time, so without this shift a dwell
-    between two vectors of a chain would advance the series across the joint.
+    Dimensions are evaluated in global time, so need to skip the
+    dwell to retain continuity between vectors in a chain.
+
     """
     dwell_offsets = chain_dwell_offsets(
         path_vectors, chain_indices(path_vectors)
@@ -444,20 +445,22 @@ def _assign_melt_pool_properties(
 ) -> None:
     """Attach melt envelopes and reproducible phases to every path vector.
 
-    With ``melt_pool.chain_phases`` each chain draws one phase row, shared by
-    its vectors, so the dimensions are continuous at every joint.
+    With ``melt_pool.chain_phases`` each chain draws a single shared phase row
+    across its vectors to ensure fluctuation continuity across the chain.
     """
     phase_rng = np.random.RandomState(random_seed)
     if not melt_pool.enable_random_phases:
         for vector in path_vectors:
             vector.set_melt_pool_properties(melt_pool, phase_rng)
         if melt_pool.chain_phases:
+            # remove gap time so the dimensions are continuous at joints
             _remove_chain_dwell(path_vectors, melt_pool)
         return
     if not path_vectors:
         return
 
     if melt_pool.chain_phases:
+        # chain index of each vector: the phase row it shares
         row_indices = chain_indices(path_vectors)
     else:
         row_indices = np.arange(len(path_vectors))
@@ -484,6 +487,7 @@ def _assign_melt_pool_properties(
             common_phases=common_phase_rows[row_index],
         )
     if melt_pool.chain_phases:
+        # have to remove the gap time to ensure continuity
         _remove_chain_dwell(path_vectors, melt_pool)
 
 

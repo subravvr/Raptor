@@ -11,9 +11,12 @@
 """Chains of spatially contiguous path vectors.
 
 A chain is a maximal run of consecutive path vectors in which each vector
-starts where the previous one ends. A time gap at a joint (a dwell) does not
-break a chain; :func:`chain_dwell_offsets` gives the dwell accumulated before
-each vector so that its phases can be shifted to remove it.
+starts where the previous one ends. This allows for polyline approximations
+to curved paths. A time gap at a joint (a dwell) does not
+break a chain. ``chain_dwell_offsets`` computes the total dwell time
+before each vector within its chain, summed over all earlier joints. The
+phases of each vector are shifted to ensure continuity in fluctuations
+along a chain.
 """
 
 from typing import List

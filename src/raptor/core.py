@@ -180,15 +180,16 @@ def conservative_vertical_interval(
 def _chain_joint_arrays(
     path_vectors: List[PathVector], e1: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Flag chain starts and give each vector its neighbors' directions.
+    """Mark chain starts and give each vector its neighbors' directions.
 
-    A vector that continues a chain has no unconditional start cap, because
-    the previous vector's end cap covers the shared joint. A direction is zero
-    where the vector has no neighbor in its chain.
+    A vector that continues a chain draws a start cap only where its start
+    dimensions exceed the previous vector's end dimensions; elsewhere the
+    previous vector's end cap covers the shared joint. Direction is zero if
+    the vector has no neighbor continuing the chain.
     """
     chains = chain_indices(path_vectors)
-    chain_starts = np.ones(len(path_vectors), dtype=np.bool_)
-    chain_starts[1:] = chains[1:] != chains[:-1]
+    chain_starts = np.ones(len(path_vectors), dtype=np.bool_)  # allocate
+    chain_starts[1:] = chains[1:] != chains[:-1]  # marking all chain starts
     previous_e1 = np.zeros((len(path_vectors), 2), dtype=np.float64)
     previous_e1[1:] = e1[:-1, :2]
     previous_e1[chain_starts] = 0.0
@@ -205,7 +206,11 @@ def _end_dimensions(
     sample_starts: np.ndarray,
     full_point_counts: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate width, depth, and height at the end of each batch vector."""
+    """Evaluate width, depth, and height at the end of each batch vector.
+
+    The kernel compares these with the next vector's start dimensions to
+    decide whether that vector needs its own start cap.
+    """
     n_vectors = sample_starts.shape[0]
     dimensions = np.empty((n_vectors, 3), dtype=np.float64)
     for vector_index in range(n_vectors):
@@ -599,8 +604,9 @@ def compute_melt_mask_kernel(
             boundary_silent = False
             excess = abs(dot_e1_xy) - half_lengths[vector_index]
             if end_caps and excess > 0.0:
-                # A cap is a solid of revolution about the endpoint, with the
-                # endpoint's dimensions (the time fraction is clamped).
+                # End cap defined as a solid of revolution about the
+                # endpoint, with the endpoint's dimensions (clamped time
+                # fraction).
                 is_start_cap = dot_e1_xy < 0.0
                 if (
                     is_start_cap
