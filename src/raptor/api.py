@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 
+from .chains import chain_dwell_offsets, chain_indices
 from .core import compute_melt_mask_grid
 from .io import read_scan_path
 from .morphology import (
@@ -224,6 +225,7 @@ def _build_melt_pool(
     components: Dict[str, np.ndarray],
     shape_factors: Dict[str, float],
     enable_random_phases: bool,
+    chain_phases: bool = False,
 ) -> MeltPool:
     """Construct a MeltPool from validated (m, 3) spectral arrays."""
     width_oscillations = components["width"]
@@ -240,6 +242,7 @@ def _build_melt_pool(
         shape_factors["height"],
         shape_factors["depth"],
         enable_random_phases,
+        chain_phases,
     )
 
 
@@ -247,13 +250,16 @@ def create_melt_pool(
     melt_pool_dict: Dict[str, Any],
     enable_random_phases: bool,
     tolerance: Optional[float] = None,
+    *,
+    chain_phases: bool = False,
 ) -> MeltPool:
     """Create a melt pool from ``(time, value)`` series for each dimension.
 
     ``melt_pool_dict`` maps ``"width"``, ``"depth"`` and ``"height"`` to
     ``(data, n_modes, scale, shape_factor)`` tuples, where ``data`` has shape
     ``(n, 2)``. To supply precomputed spectra instead, use
-    :func:`create_melt_pool_from_spectra`.
+    :func:`create_melt_pool_from_spectra`. ``chain_phases`` is passed to
+    :class:`MeltPool`.
     """
     _require_melt_pool_dimensions(melt_pool_dict)
     processed_components: Dict[str, np.ndarray] = {}
@@ -292,7 +298,10 @@ def create_melt_pool(
         shape_factors[key] = shape_factor
 
     return _build_melt_pool(
-        processed_components, shape_factors, enable_random_phases
+        processed_components,
+        shape_factors,
+        enable_random_phases,
+        chain_phases=chain_phases,
     )
 
 
@@ -300,6 +309,8 @@ def create_melt_pool_from_spectra(
     spectra: Dict[str, Any],
     enable_random_phases: bool,
     means: Optional[Dict[str, float]] = None,
+    *,
+    chain_phases: bool = False,
 ) -> MeltPool:
     """Create a melt pool from precomputed cosine spectra.
 
@@ -323,6 +334,8 @@ def create_melt_pool_from_spectra(
     before ``scale``, and ``scale`` multiplies every amplitude including the
     mean. Passing the width spectrum as the depth with ``scale = eta_D``
     therefore gives ``D(t) = eta_D * W(t)``.
+
+    ``chain_phases`` is passed to :class:`MeltPool`.
     """
     _require_melt_pool_dimensions(spectra)
     means = {} if means is None else dict(means)
@@ -386,8 +399,36 @@ def create_melt_pool_from_spectra(
         shape_factors[key] = shape_factor
 
     return _build_melt_pool(
-        processed_components, shape_factors, enable_random_phases
+        processed_components,
+        shape_factors,
+        enable_random_phases,
+        chain_phases=chain_phases,
     )
+
+
+def _remove_chain_dwell(
+    path_vectors: List[PathVector], melt_pool: MeltPool
+) -> None:
+    """Shift phases so that each chain's dimensions skip its dwells.
+
+    Dimensions are evaluated in global time, so without this shift a dwell
+    between two vectors of a chain would advance the series across the joint.
+    """
+    dwell_offsets = chain_dwell_offsets(
+        path_vectors, chain_indices(path_vectors)
+    )
+    for vector, dwell in zip(path_vectors, dwell_offsets):
+        if dwell == 0.0:
+            continue
+        vector.width_phases -= (
+            2.0 * np.pi * melt_pool.width_oscillations[:, 1] * dwell
+        )
+        vector.depth_phases -= (
+            2.0 * np.pi * melt_pool.depth_oscillations[:, 1] * dwell
+        )
+        vector.height_phases -= (
+            2.0 * np.pi * melt_pool.height_oscillations[:, 1] * dwell
+        )
 
 
 def _assign_melt_pool_properties(
@@ -395,36 +436,49 @@ def _assign_melt_pool_properties(
     melt_pool: MeltPool,
     random_seed: Optional[int],
 ) -> None:
-    """Attach melt envelopes and reproducible phases to every path vector."""
+    """Attach melt envelopes and reproducible phases to every path vector.
+
+    With ``melt_pool.chain_phases`` each chain draws one phase row, shared by
+    its vectors, so the dimensions are continuous at every joint.
+    """
     phase_rng = np.random.RandomState(random_seed)
     if not melt_pool.enable_random_phases:
         for vector in path_vectors:
             vector.set_melt_pool_properties(melt_pool, phase_rng)
+        if melt_pool.chain_phases:
+            _remove_chain_dwell(path_vectors, melt_pool)
         return
     if not path_vectors:
         return
 
+    if melt_pool.chain_phases:
+        row_indices = chain_indices(path_vectors)
+    else:
+        row_indices = np.arange(len(path_vectors))
+    n_rows = int(row_indices[-1]) + 1
     max_modes = max(
         melt_pool.width_oscillations.shape[0],
         melt_pool.depth_oscillations.shape[0],
         melt_pool.height_oscillations.shape[0],
     )
     common_phase_rows = np.empty(
-        (len(path_vectors), max_modes),
+        (n_rows, max_modes),
         dtype=np.float64,
     )
     common_phase_rows[:, 0] = 0.0
     common_phase_rows[:, 1:] = phase_rng.uniform(
         0.0,
         2.0 * np.pi,
-        (len(path_vectors), max_modes - 1),
+        (n_rows, max_modes - 1),
     )
-    for vector, common_phases in zip(path_vectors, common_phase_rows):
+    for vector, row_index in zip(path_vectors, row_indices):
         vector.set_melt_pool_properties(
             melt_pool,
             phase_rng,
-            common_phases=common_phases,
+            common_phases=common_phase_rows[row_index],
         )
+    if melt_pool.chain_phases:
+        _remove_chain_dwell(path_vectors, melt_pool)
 
 
 def compute_porosity(

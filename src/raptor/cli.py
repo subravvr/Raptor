@@ -72,6 +72,7 @@ def main() -> int:
         enable_random_phases = scan_pattern_parameters[
             "enable_random_segment_phase"
         ]
+        chain_phases = scan_pattern_parameters.get("chain_phases", False)
         powder_consolidation = scan_pattern_parameters.get(
             "powder_consolidation", DEFAULT_POWDER_CONSOLIDATION
         )
@@ -190,6 +191,7 @@ def main() -> int:
     param_summary = {
         "Scan Paths": scan_path_files,
         "Random Phases": f"{enable_random_phases}",
+        "Chain Phases": f"{chain_phases}",
         "Layer Height": f"{layer_height:.2e} m",
         "Powder Consolidation": f"{powder_consolidation}",
         "VTK Output": vtk_file,
@@ -242,10 +244,17 @@ def main() -> int:
 
         if spectral_input:
             melt_pool = create_melt_pool_from_spectra(
-                melt_pool_data, enable_random_phases, means=melt_pool_means
+                melt_pool_data,
+                enable_random_phases,
+                means=melt_pool_means,
+                chain_phases=chain_phases,
             )
         else:
-            melt_pool = create_melt_pool(melt_pool_data, enable_random_phases)
+            melt_pool = create_melt_pool(
+                melt_pool_data,
+                enable_random_phases,
+                chain_phases=chain_phases,
+            )
 
         # instantiate voxel grid
         grid = (

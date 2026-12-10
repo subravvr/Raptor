@@ -204,3 +204,11 @@ def test_cli_rejects_invalid_powder_consolidation(
 
     assert status == 1
     assert "powder_consolidation" in capsys.readouterr().out
+
+
+def test_cli_passes_chain_phases(tmp_path, monkeypatch):
+    case_dir = _write_case(tmp_path, SPECTRAL_MELT_POOL, "  chain_phases: true")
+    status, observed = _run_cli(case_dir, monkeypatch)
+
+    assert status == 0
+    assert observed["melt_pool"].chain_phases

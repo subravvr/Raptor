@@ -18,6 +18,8 @@ class MeltPool:
 
     Attributes:
         width_mean: mean (mode number 0) of the oscillations
+        chain_phases: vectors of one chain (:mod:`raptor.chains`) share a
+            phase row, so the dimensions are continuous at every joint
     """
 
     def __init__(
@@ -32,6 +34,7 @@ class MeltPool:
         height_shape_factor: float,
         depth_shape_factor: float,
         enable_random_phases: bool,
+        chain_phases: bool = False,
     ):
         self.width_oscillations = width_oscillations
         self.depth_oscillations = depth_oscillations
@@ -46,6 +49,7 @@ class MeltPool:
         self.depth_shape_factor = depth_shape_factor
 
         self.enable_random_phases = enable_random_phases
+        self.chain_phases = chain_phases
 
         self.width_mean = self.width_oscillations[0, 0]
         self.depth_mean = self.depth_oscillations[0, 0]

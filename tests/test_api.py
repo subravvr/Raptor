@@ -35,6 +35,13 @@ from raptor.api import (
     compute_morphology,
     write_morphology,
 )
+from raptor.api import _assign_melt_pool_properties
+from raptor.chains import chain_dwell_offsets, chain_indices
+from raptor.spectral import (
+    build_spectral_history_batch,
+    evaluate_spectral_table,
+    prepare_spectral_history_plan,
+)
 from raptor.structures import Grid, PathVector, MeltPool
 
 
@@ -1128,3 +1135,170 @@ class TestPathVectorPowderConsolidation:
         consolidated_z = np.unique([v.start_point[2] for v in consolidated])
         np.testing.assert_allclose(np.diff(nominal_z), layer)
         np.testing.assert_allclose(np.diff(consolidated_z), 2.0 * layer)
+
+
+# =============================================================================
+# Tests for chain phases
+# =============================================================================
+
+
+def _chain_melt_pool(chain_phases=False, random_phases=True):
+    def oscillations(mean, amplitudes, frequencies):
+        rows = [[mean, 0.0, 0.0]] + [
+            [amplitude, frequency, 0.3]
+            for amplitude, frequency in zip(amplitudes, frequencies)
+        ]
+        return np.array(rows, dtype=np.float64)
+
+    width = oscillations(200e-6, [10e-6, 6e-6, 3e-6], [210.0, 740.0, 1830.0])
+    depth = oscillations(80e-6, [5e-6, 2e-6], [330.0, 1170.0])
+    height = oscillations(
+        60e-6, [4e-6, 2e-6, 1e-6, 1e-6], [150.0, 520.0, 990.0, 2400.0]
+    )
+    return MeltPool(
+        width,
+        depth,
+        height,
+        np.abs(width[:, 0]).sum(),
+        np.abs(depth[:, 0]).sum(),
+        np.abs(height[:, 0]).sum(),
+        2.0,
+        2.0,
+        2.0,
+        random_phases,
+        chain_phases=chain_phases,
+    )
+
+
+def _square_chain(dwell=0.0, offset=(0.0, 0.0)):
+    """Three vectors around a 1 mm square, with a dwell at each corner."""
+    corners = np.array([(0, 0), (1e-3, 0), (1e-3, 1e-3), (0, 1e-3)])
+    corners = corners + np.asarray(offset)
+    vectors = []
+    start_time = 0.0
+    for start, end in zip(corners[:-1], corners[1:]):
+        vector = PathVector(
+            np.array([start[0], start[1], 0.0]),
+            np.array([end[0], end[1], 0.0]),
+            start_time,
+            start_time + 1e-3,
+        )
+        vector.set_coordinate_frame()
+        vectors.append(vector)
+        start_time += 1e-3 + dwell
+    return vectors
+
+
+def _joint_jumps(vectors, melt_pool):
+    """Largest dimension jump at each joint, and the table error bound."""
+    plan = prepare_spectral_history_plan(2e-6, melt_pool, vectors)
+    offsets, table = build_spectral_history_batch(plan, 0, len(vectors))
+    jumps = []
+    for i in range(len(vectors) - 1):
+        end = evaluate_spectral_table(
+            1.0, i, offsets, table, plan.sample_starts, plan.point_counts
+        )
+        start = evaluate_spectral_table(
+            0.0, i + 1, offsets, table, plan.sample_starts, plan.point_counts
+        )
+        jumps.append(max(abs(float(a) - float(b)) for a, b in zip(end, start)))
+    return np.array(jumps), plan.table_error_bound
+
+
+class TestChainPhases:
+    def test_flag_off_draws_one_row_per_vector(self):
+        melt_pool = _chain_melt_pool()
+        vectors = _square_chain() + _square_chain(offset=(5e-3, 0.0))
+        _assign_melt_pool_properties(vectors, melt_pool, 11)
+
+        rng = np.random.RandomState(11)
+        rows = np.zeros((len(vectors), melt_pool.n_modes))
+        rows[:, 1:] = rng.uniform(
+            0.0, 2.0 * np.pi, (len(vectors), melt_pool.n_modes - 1)
+        )
+        for vector, row in zip(vectors, rows):
+            np.testing.assert_array_equal(vector.width_phases, row[:4])
+            np.testing.assert_array_equal(vector.depth_phases, row[:3])
+            np.testing.assert_array_equal(vector.height_phases, row[:5])
+
+    def test_chain_shares_one_phase_row(self):
+        melt_pool = _chain_melt_pool(chain_phases=True)
+        vectors = _square_chain(dwell=2e-3) + _square_chain(
+            dwell=2e-3, offset=(5e-3, 0.0)
+        )
+        _assign_melt_pool_properties(vectors, melt_pool, 3)
+
+        dwell_offsets = chain_dwell_offsets(vectors, chain_indices(vectors))
+        for name, oscillations in (
+            ("width_phases", melt_pool.width_oscillations),
+            ("depth_phases", melt_pool.depth_oscillations),
+            ("height_phases", melt_pool.height_oscillations),
+        ):
+            frequencies = oscillations[:, 1]
+            rows = [
+                getattr(vector, name) + 2.0 * np.pi * frequencies * dwell
+                for vector, dwell in zip(vectors, dwell_offsets)
+            ]
+            for j in (1, 2):
+                np.testing.assert_allclose(rows[j], rows[0], atol=1e-12)
+                np.testing.assert_allclose(rows[3 + j], rows[3], atol=1e-12)
+            assert not np.allclose(rows[0], rows[3])
+
+    @pytest.mark.parametrize("random_phases", [True, False])
+    @pytest.mark.parametrize("dwell", [0.0, 2e-3])
+    def test_dimensions_continuous_at_joints(self, random_phases, dwell):
+        melt_pool = _chain_melt_pool(True, random_phases)
+        vectors = _square_chain(dwell=dwell)
+        _assign_melt_pool_properties(vectors, melt_pool, 5)
+
+        jumps, error_bound = _joint_jumps(vectors, melt_pool)
+        # One table evaluation on each side of the joint.
+        assert np.all(jumps <= 2.0 * error_bound)
+
+    def test_dimensions_jump_without_chain_phases(self):
+        melt_pool = _chain_melt_pool(chain_phases=False)
+        vectors = _square_chain()
+        _assign_melt_pool_properties(vectors, melt_pool, 5)
+
+        jumps, error_bound = _joint_jumps(vectors, melt_pool)
+        assert jumps.max() > 10.0 * error_bound
+
+    def test_table_phases_shift_only_by_dwell(self):
+        melt_pool = _chain_melt_pool(True, random_phases=False)
+        table_phases = melt_pool.width_oscillations[:, 2]
+        vectors = _square_chain()
+        _assign_melt_pool_properties(vectors, melt_pool, 5)
+        for vector in vectors:
+            np.testing.assert_array_equal(vector.width_phases, table_phases)
+
+        vectors = _square_chain(dwell=2e-3)
+        _assign_melt_pool_properties(vectors, melt_pool, 5)
+        frequencies = melt_pool.width_oscillations[:, 1]
+        for j, vector in enumerate(vectors):
+            np.testing.assert_allclose(
+                vector.width_phases,
+                table_phases - 2.0 * np.pi * frequencies * 2e-3 * j,
+            )
+            assert vector.phases is vector.width_phases
+
+    def test_factories_pass_chain_phases(self):
+        spectrum = np.array([[200e-6, 0.0, 0.0], [5e-6, 300.0, 0.1]])
+        spectra = {
+            "width": (spectrum, 1.0, 2.0),
+            "depth": (spectrum, 0.5, 2.0),
+            "height": (spectrum, 0.3, 1.0),
+        }
+        melt_pool = create_melt_pool_from_spectra(
+            spectra, True, chain_phases=True
+        )
+        assert melt_pool.chain_phases
+
+        series = np.column_stack(
+            (np.linspace(0, 1e-2, 64), 1e-4 + 1e-6 * np.sin(np.arange(64)))
+        )
+        melt_pool = create_melt_pool(
+            {key: (series, 3, 1.0, 2.0) for key in spectra},
+            True,
+            chain_phases=True,
+        )
+        assert melt_pool.chain_phases
