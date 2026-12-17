@@ -11,12 +11,19 @@
 import time
 import warnings
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from .chains import chain_dwell_offsets, chain_indices
 from .core import compute_melt_mask_grid
+from .gp import (
+    assign_gaussian_process_widths,
+    condition_vacant as _condition_vacant,
+    create_gaussian_process,
+    melted_at_points,
+    resolve_table_spacing,
+)
 from .io import read_scan_path
 from .morphology import (
     collect_zero_indices,
@@ -412,6 +419,64 @@ def create_melt_pool_from_spectra(
     )
 
 
+def create_melt_pool_from_gaussian_process(
+    components: List[Tuple[float, float]],
+    width_distribution: Dict[str, Any],
+    depth_ratio: float,
+    height_ratio: float,
+    *,
+    width_shape: float = 2.0,
+    depth_shape: float = 1.0,
+    height_shape: float = 1.0,
+    chain_phases: bool = False,
+    end_caps: bool = False,
+    table_spacing: Optional[float] = None,
+) -> MeltPool:
+    """Create a melt pool whose width is a Gaussian process in arc length.
+
+    The latent is a sum of unit-variance Matern-3/2 processes, given as
+    ``(weight, correlation_length)`` pairs with weights summing to one and
+    correlation lengths in meters. The width is the latent mapped to a
+    truncated normal (``mean`` and ``bounds`` in meters, ``cov``; the mean
+    and coefficient of variation are those of the truncated width). Depth
+    and height are ``depth_ratio`` and ``height_ratio`` times the width.
+    With ``chain_phases`` the latent runs continuously through each chain;
+    otherwise every vector is independent. ``table_spacing`` caps the
+    arc-length spacing of the width table (m); the spectral error budget of
+    :func:`compute_porosity` sets it otherwise. See :mod:`raptor.gp`.
+    """
+    gaussian_process = create_gaussian_process(
+        components,
+        width_distribution,
+        depth_ratio,
+        height_ratio,
+        table_spacing,
+    )
+    for key, shape_factor in (
+        ("width", width_shape),
+        ("depth", depth_shape),
+        ("height", height_shape),
+    ):
+        _validate_scale_and_shape(key, 1.0, shape_factor)
+    mean = float(width_distribution["mean"])
+    width_max = gaussian_process.width_bounds[1]
+    return MeltPool(
+        np.array([[mean, 0.0, 0.0]]),
+        np.array([[depth_ratio * mean, 0.0, 0.0]]),
+        np.array([[height_ratio * mean, 0.0, 0.0]]),
+        width_max,
+        depth_ratio * width_max,
+        height_ratio * width_max,
+        width_shape,
+        height_shape,
+        depth_shape,
+        False,
+        chain_phases,
+        end_caps,
+        gaussian_process=gaussian_process,
+    )
+
+
 def _remove_chain_dwell(
     path_vectors: List[PathVector], melt_pool: MeltPool
 ) -> None:
@@ -442,13 +507,41 @@ def _assign_melt_pool_properties(
     path_vectors: List[PathVector],
     melt_pool: MeltPool,
     random_seed: Optional[int],
+    resolution: Optional[float] = None,
+    spectral_error_fraction: float = DEFAULT_SPECTRAL_ERROR_FRACTION,
+    pins: Optional[List[Tuple[int, float, float]]] = None,
 ) -> None:
     """Attach melt envelopes and reproducible phases to every path vector.
 
     With ``melt_pool.chain_phases`` each chain draws a single shared phase row
     across its vectors to ensure fluctuation continuity across the chain.
+    A Gaussian-process melt pool instead samples each vector's widths; the
+    table spacing follows from ``resolution`` and the error budget, and
+    ``pins`` fix the latent at given points (:mod:`raptor.gp`).
     """
     phase_rng = np.random.RandomState(random_seed)
+    if pins and melt_pool.gaussian_process is None:
+        raise ValueError("pins require a Gaussian-process melt pool.")
+    if melt_pool.gaussian_process is not None:
+        if resolution is None:
+            raise ValueError(
+                "A Gaussian-process melt pool needs the grid resolution."
+            )
+        for vector in path_vectors:
+            vector.set_melt_pool_properties(melt_pool, phase_rng)
+        assign_gaussian_process_widths(
+            path_vectors,
+            melt_pool.gaussian_process,
+            melt_pool.chain_phases,
+            resolve_table_spacing(
+                melt_pool.gaussian_process,
+                resolution,
+                spectral_error_fraction,
+            ),
+            random_seed,
+            pins,
+        )
+        return
     if not melt_pool.enable_random_phases:
         for vector in path_vectors:
             vector.set_melt_pool_properties(melt_pool, phase_rng)
@@ -501,6 +594,7 @@ def compute_porosity(
     spectral_error_fraction: float = DEFAULT_SPECTRAL_ERROR_FRACTION,
     memory_limit_mb: Optional[int] = None,
     boundary_tracking: bool = True,
+    pins: Optional[List[Tuple[int, float, float]]] = None,
 ) -> np.ndarray:
     """Compute the porosity phase field.
 
@@ -518,6 +612,9 @@ def compute_porosity(
     units of 1024**2 bytes. ``None`` uses ``RAPTOR_MEMORY_LIMIT_MB`` when set,
     otherwise 80 percent of currently available memory. A smaller budget
     streams ordered spectral-table batches without reducing accuracy.
+    ``pins`` (Gaussian-process melt pools only) lists ``(vector_index,
+    time_fraction, latent)`` triples that the latent passes through; see
+    :func:`condition_vacant`.
     """
     if tile_width is not None and (
         not np.isfinite(tile_width) or tile_width <= 0.0
@@ -537,7 +634,14 @@ def compute_porosity(
 
     print(f"Preparing {len(path_vectors)} path vectors for simulation...")
     t0_setup = time.time()
-    _assign_melt_pool_properties(path_vectors, melt_pool, random_seed)
+    _assign_melt_pool_properties(
+        path_vectors,
+        melt_pool,
+        random_seed,
+        grid.resolution,
+        spectral_error_fraction,
+        pins,
+    )
     print(f" -> Vector preparation complete ({time.time() - t0_setup:.8f}s).")
 
     print("Running melt-mask calculation...")
@@ -590,6 +694,68 @@ def compute_porosity(
     porosity_field = melted_mask_flat.reshape(grid.shape, order="C")
 
     return porosity_field
+
+
+def compute_melt_at_points(
+    points: np.ndarray,
+    path_vectors: List[PathVector],
+    melt_pool: MeltPool,
+    resolution: float,
+    random_seed: Optional[int] = None,
+    *,
+    spectral_error_fraction: float = DEFAULT_SPECTRAL_ERROR_FRACTION,
+    pins: Optional[List[Tuple[int, float, float]]] = None,
+) -> np.ndarray:
+    """Whether one realization melts each of ``points`` (shape (m, 3)).
+
+    The realization is the one :func:`compute_porosity` draws on a grid of
+    spacing ``resolution`` with the same seed and pins; the melt test at
+    each point is the kernel's. Gaussian-process melt pools only.
+    """
+    if melt_pool.gaussian_process is None:
+        raise ValueError(
+            "compute_melt_at_points requires a Gaussian-process melt pool."
+        )
+    _assign_melt_pool_properties(
+        path_vectors,
+        melt_pool,
+        random_seed,
+        resolution,
+        spectral_error_fraction,
+        pins,
+    )
+    return melted_at_points(points, path_vectors, melt_pool, resolution)
+
+
+def condition_vacant(
+    point: np.ndarray,
+    path_vectors: List[PathVector],
+    melt_pool: MeltPool,
+    resolution: float,
+    random_seed: Optional[int] = None,
+    *,
+    spectral_error_fraction: float = DEFAULT_SPECTRAL_ERROR_FRACTION,
+) -> List[Tuple[int, float, float]]:
+    """Draw pins under which ``point`` is unmelted.
+
+    Passing the pins to :func:`compute_porosity` (or
+    :func:`compute_melt_at_points`) with the same ``resolution`` and
+    ``spectral_error_fraction`` samples a realization conditioned on the
+    point being a pore. Gaussian-process melt pools only.
+    """
+    if melt_pool.gaussian_process is None:
+        raise ValueError(
+            "condition_vacant requires a Gaussian-process melt pool."
+        )
+    rng = np.random.RandomState(0)
+    for vector in path_vectors:
+        vector.set_melt_pool_properties(melt_pool, rng)
+    spacing = resolve_table_spacing(
+        melt_pool.gaussian_process, resolution, spectral_error_fraction
+    )
+    return _condition_vacant(
+        point, path_vectors, melt_pool, spacing, random_seed
+    )
 
 
 def compute_phase_histogram(porosity: np.ndarray) -> Dict[int, int]:

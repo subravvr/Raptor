@@ -22,6 +22,8 @@ class MeltPool:
             phase row, so the dimensions are continuous at every joint
         end_caps: semicircular caps beyond each vector end; requires
             chain_phases
+        gaussian_process: if set, a :class:`raptor.gp.GaussianProcess`
+            that samples the dimensions in place of the oscillations
     """
 
     def __init__(
@@ -38,6 +40,7 @@ class MeltPool:
         enable_random_phases: bool,
         chain_phases: bool = False,
         end_caps: bool = False,
+        gaussian_process=None,
     ):
         if end_caps and not chain_phases:
             raise ValueError("end_caps requires chain_phases.")
@@ -56,6 +59,7 @@ class MeltPool:
         self.enable_random_phases = enable_random_phases
         self.chain_phases = chain_phases
         self.end_caps = end_caps
+        self.gaussian_process = gaussian_process
 
         self.width_mean = self.width_oscillations[0, 0]
         self.depth_mean = self.depth_oscillations[0, 0]

@@ -11,13 +11,13 @@
 """Accuracy-controlled spectral evaluation and packed history tables."""
 
 from dataclasses import dataclass, replace
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from numba import njit, prange
 
+from .gp import table_error_bound as gaussian_process_error_bound
 from .structures import MeltPool, PathVector
-
 
 _FLOAT32_EPSILON = np.finfo(np.float32).eps
 # Baseline absolute-error allowance for the DirectXMath degree-10 cosine
@@ -63,6 +63,9 @@ class SpectralHistoryPlan:
     height_amplitudes: np.ndarray
     height_frequencies: np.ndarray
     table_error_bound: float
+    # Gaussian-process dimensions: the complete packed table and its offsets.
+    precomputed_table: Optional[np.ndarray] = None
+    precomputed_offsets: Optional[np.ndarray] = None
 
     @property
     def total_points(self) -> int:
@@ -93,7 +96,12 @@ class SpectralHistoryPlan:
             self.height_amplitudes,
             self.height_frequencies,
         )
-        return sum(array.nbytes for array in arrays)
+        fixed = sum(array.nbytes for array in arrays)
+        if self.precomputed_table is not None:
+            fixed += (
+                self.precomputed_table.nbytes + self.precomputed_offsets.nbytes
+            )
+        return fixed
 
 
 def spectral_approximation_error_bound(
@@ -353,6 +361,8 @@ def prepare_spectral_history_plan(
     not sampling density or the requested numerical error bound.
     """
     validate_spectral_error_fraction(spectral_error_fraction)
+    if melt_pool.gaussian_process is not None:
+        return _prepare_gaussian_process_plan(melt_pool, path_vectors)
     width_amplitudes64 = np.ascontiguousarray(
         melt_pool.width_oscillations[:, 0]
     )
@@ -515,6 +525,49 @@ def prepare_spectral_history_plan(
     )
 
 
+def _prepare_gaussian_process_plan(
+    melt_pool: MeltPool, path_vectors: List[PathVector]
+) -> SpectralHistoryPlan:
+    """Pack the sampled Gaussian-process widths into a complete table."""
+    gaussian_process = melt_pool.gaussian_process
+    point_counts = np.array(
+        [vector.widths.size for vector in path_vectors], dtype=np.int64
+    )
+    offsets = np.zeros(len(path_vectors) + 1, dtype=np.int64)
+    offsets[1:] = np.cumsum(point_counts)
+    widths = np.concatenate([vector.widths for vector in path_vectors])
+    table = np.empty((widths.size, 3), dtype=np.float32)
+    table[:, 0] = widths
+    table[:, 1] = gaussian_process.depth_ratio * widths
+    table[:, 2] = gaussian_process.height_ratio * widths
+    lengths = np.array(
+        [np.sqrt(vector.distance_sqr) for vector in path_vectors]
+    )
+    spacing = float(np.max(lengths / (point_counts - 1), initial=0.0))
+    empty = np.zeros((len(path_vectors), 0), dtype=np.float32)
+    none = np.zeros(0, dtype=np.float32)
+    return SpectralHistoryPlan(
+        durations=np.array([vector.duration for vector in path_vectors]),
+        point_counts=point_counts,
+        sample_starts=np.zeros(len(path_vectors), dtype=np.int64),
+        stored_point_counts=point_counts.copy(),
+        width_phases=empty,
+        depth_phases=empty,
+        height_phases=empty,
+        width_amplitudes=none,
+        width_frequencies=none,
+        depth_amplitudes=none,
+        depth_frequencies=none,
+        height_amplitudes=none,
+        height_frequencies=none,
+        table_error_bound=gaussian_process_error_bound(
+            gaussian_process, spacing
+        ),
+        precomputed_table=table,
+        precomputed_offsets=offsets,
+    )
+
+
 def build_spectral_history_batch(
     plan: SpectralHistoryPlan,
     start: int,
@@ -524,6 +577,18 @@ def build_spectral_history_batch(
     stored_counts = plan.stored_point_counts[start:stop]
     offsets = np.zeros(stop - start + 1, dtype=np.int64)
     offsets[1:] = np.cumsum(stored_counts)
+    if plan.precomputed_table is not None:
+        rows = np.concatenate(
+            [
+                np.arange(first, first + count)
+                for first, count in zip(
+                    plan.precomputed_offsets[start:stop]
+                    + plan.sample_starts[start:stop],
+                    stored_counts,
+                )
+            ]
+        )
+        return offsets, np.ascontiguousarray(plan.precomputed_table[rows])
     table = build_spectral_tables(
         plan.durations[start:stop],
         offsets,
