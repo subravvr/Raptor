@@ -31,6 +31,7 @@ from .morphology import (
     label_sparse_defects,
 )
 from .resources import validate_memory_limit
+from .smc import PoreVolumeSurvival, compute_pore_volume_survival  # noqa: F401
 from .spectral import (
     DEFAULT_SPECTRAL_ERROR_FRACTION,
     validate_spectral_error_fraction,

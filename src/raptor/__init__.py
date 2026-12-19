@@ -5,6 +5,7 @@ from importlib import import_module
 __all__ = [
     "compute_spectral_components",
     "compute_porosity",
+    "compute_pore_volume_survival",
     "compute_phase_histogram",
     "write_vtk",
     "read_scan_path",
@@ -19,6 +20,10 @@ _EXPORTS = {
         "compute_spectral_components",
     ),
     "compute_porosity": ("raptor.api", "compute_porosity"),
+    "compute_pore_volume_survival": (
+        "raptor.api",
+        "compute_pore_volume_survival",
+    ),
     "compute_phase_histogram": ("raptor.api", "compute_phase_histogram"),
     "write_vtk": ("raptor.api", "write_vtk"),
     "read_scan_path": ("raptor.io", "read_scan_path"),
